@@ -23,7 +23,10 @@ st.markdown("""
 API_KEY = st.secrets["API_KEY"]
 RAPIDAPI_KEY = st.secrets["RAPIDAPI_KEY"]
 HEADERS = {"x-apisports-key": API_KEY}
-SEASON = 2025
+
+# עונה דינמית: משחקים מתחילים באוגוסט, לכן מאוגוסט ואילך העונה היא השנה הנוכחית
+_עכשיו = datetime.now()
+SEASON = _עכשיו.year if _עכשיו.month >= 8 else _עכשיו.year - 1
 
 LEAGUES = {
     "Premier League": 39, "La Liga": 140, "Bundesliga": 78,
@@ -41,24 +44,34 @@ LEAGUES = {
 @st.cache_data(ttl=3600)
 def טען_נתונים():
     all_matches = []
+    שגיאות = []
     for league_name, league_id in LEAGUES.items():
         url = "https://v3.football.api-sports.io/fixtures"
         params = {"league": league_id, "season": SEASON, "from": לפני_חודשיים, "to": היום, "status": "FT"}
-        response = requests.get(url, headers=HEADERS, params=params)
-        data = response.json()
-        if data.get("errors"): continue
-        for match in data["response"]:
+        try:
+            response = requests.get(url, headers=HEADERS, params=params, timeout=20)
+            data = response.json()
+        except Exception as e:
+            שגיאות.append(f"{league_name}: {e}")
+            continue
+        if data.get("errors"):
+            שגיאות.append(f"{league_name}: {data['errors']}")
+            continue
+        for match in data.get("response", []):
             all_matches.append({
                 "ליגה": league_name,
                 "תאריך": match["fixture"]["date"][:10],
                 "בית": match["teams"]["home"]["name"],
                 "חוץ": match["teams"]["away"]["name"],
+                "בית_id": match["teams"]["home"]["id"],
+                "חוץ_id": match["teams"]["away"]["id"],
                 "שערי בית": match["goals"]["home"],
                 "שערי חוץ": match["goals"]["away"],
                 "תוצאה": "בית" if match["teams"]["home"]["winner"] else
                           "חוץ" if match["teams"]["away"]["winner"] else "תיקו"
             })
-    return pd.DataFrame(all_matches)
+    עמודות = ["ליגה", "תאריך", "בית", "חוץ", "בית_id", "חוץ_id", "שערי בית", "שערי חוץ", "תוצאה"]
+    return pd.DataFrame(all_matches, columns=עמודות), שגיאות
 
 @st.cache_data(ttl=3600)
 def קבל_מצב_טבלה(league_id):
@@ -66,7 +79,7 @@ def קבל_מצב_טבלה(league_id):
     params = {"league": league_id, "season": SEASON}
     response = requests.get(url, headers=HEADERS, params=params)
     data = response.json()
-    if not data["response"]: return {}
+    if not data.get("response"): return {}
     טבלה = {}
     standings = data["response"][0]["league"]["standings"][0]
     סה_כ = len(standings)
@@ -125,7 +138,7 @@ def קבל_h2h(id_בית, id_חוץ):
     params = {"h2h": f"{id_בית}-{id_חוץ}", "from": "2020-01-01", "to": היום}
     response = requests.get(url, headers=HEADERS, params=params)
     data = response.json()
-    if not data["response"]: return None
+    if not data.get("response"): return None
     ניצחונות_בית = ניצחונות_חוץ = תיקו = 0
     שערים = []
     משחקים = sorted(data["response"], key=lambda x: x["fixture"]["date"])[-10:]
@@ -191,14 +204,14 @@ def קבל_קרנות(team_id, league_id, num_matches=5):
     params = {"team": team_id, "league": league_id, "season": SEASON, "last": num_matches, "status": "FT"}
     response = requests.get(url, headers=HEADERS, params=params)
     data = response.json()
-    if data.get("errors") or not data["response"]: return None
+    if data.get("errors") or not data.get("response"): return None
     קרנות_לטובת = []
     for משחק in data["response"][:num_matches]:
         fixture_id = משחק["fixture"]["id"]
         url_סטט = "https://v3.football.api-sports.io/fixtures/statistics"
         response_סטט = requests.get(url_סטט, headers=HEADERS, params={"fixture": fixture_id})
         data_סטט = response_סטט.json()
-        if not data_סטט["response"]: continue
+        if not data_סטט.get("response"): continue
         for קבוצה_סטט in data_סטט["response"]:
             if קבוצה_סטט["team"]["id"] == team_id:
                 for סטטיסטיקה in קבוצה_סטט["statistics"]:
@@ -212,7 +225,7 @@ def קבל_פציעות(team_id, league_id):
     params = {"team": team_id, "league": league_id, "season": SEASON}
     response = requests.get(url, headers=HEADERS, params=params)
     data = response.json()
-    if data.get("errors") or not data["response"]: return []
+    if data.get("errors") or not data.get("response"): return []
     ממוינים = sorted(data["response"], key=lambda x: x["fixture"]["date"], reverse=True)
     תאריך_אחרון = ממוינים[0]["fixture"]["date"][:10]
     שחקנים_שראינו = set()
@@ -325,14 +338,14 @@ def חשב_רמזור(ת, דעה_שנייה=None, id_בית=None, id_חוץ=None
             params = {"team": team_id, "league": lg_id, "season": SEASON, "last": 5, "status": "FT"}
             response = requests.get(url, headers=HEADERS, params=params)
             data = response.json()
-            if data.get("errors") or not data["response"]: return []
+            if data.get("errors") or not data.get("response"): return []
             קרנות_רשימה = []
             for משחק in data["response"][:5]:
                 fixture_id = משחק["fixture"]["id"]
                 url_סטט = "https://v3.football.api-sports.io/fixtures/statistics"
                 response_סטט = requests.get(url_סטט, headers=HEADERS, params={"fixture": fixture_id})
                 data_סטט = response_סטט.json()
-                if not data_סטט["response"]: continue
+                if not data_סטט.get("response"): continue
                 for קבוצה_סטט in data_סטט["response"]:
                     if קבוצה_סטט["team"]["id"] == team_id:
                         for סטטיסטיקה in קבוצה_סטט["statistics"]:
@@ -371,15 +384,36 @@ def חשב_רמזור(ת, דעה_שנייה=None, id_בית=None, id_חוץ=None
     }
 
 st.title("⚽ מנתח משחקי כדורגל")
-st.markdown(f"*נתונים עדכניים — {לפני_חודשיים} עד {היום}*")
+st.markdown(f"*נתונים עדכניים — {לפני_חודשיים} עד {היום} | עונה {SEASON}*")
 
 with st.spinner("טוען נתונים..."):
-    df = טען_נתונים()
+    df, שגיאות_api = טען_נתונים()
     טבלאות = {ל: קבל_מצב_טבלה(league_id) for ל, league_id in LEAGUES.items()}
 
-קבוצות_לפי_ליגה = {ל: sorted(df[df["ליגה"] == ל]["בית"].unique().tolist()) for ל in LEAGUES.keys()}
+# === בדיקת תקינות: אם אין נתונים — מציגים אבחון במקום לקרוס ===
+if df.empty:
+    st.error(f"לא התקבלו משחקים מה-API (עונה {SEASON}, {לפני_חודשיים} עד {היום}).")
+    if שגיאות_api:
+        st.markdown("**שגיאות שהוחזרו מה-API:**")
+        for ש in שגיאות_api:
+            st.code(ש)
+        st.info("אם מופיעה שגיאת תוכנית (Plan/Free) או חריגה ממכסה — זו המגבלה של ה-API ולא של הקוד.")
+    else:
+        st.info("ה-API ענה תקין אבל בלי משחקים בטווח התאריכים (כנראה פגרה). אפשר להרחיב את הטווח ב-לפני_חודשיים.")
+    if st.button("🔄 נקה מטמון ונסה שוב"):
+        st.cache_data.clear()
+        st.rerun()
+    st.stop()
 
-קבוצות_ids = {
+if שגיאות_api:
+    with st.expander(f"⚠️ שגיאות חלקיות מה-API ({len(שגיאות_api)})"):
+        for ש in שגיאות_api:
+            st.code(ש)
+
+קבוצות_לפי_ליגה = {ל: sorted(df[df["ליגה"] == ל]["בית"].unique().tolist()) for ל in LEAGUES.keys()}
+קבוצות_לפי_ליגה = {ל: ק for ל, ק in קבוצות_לפי_ליגה.items() if ק}
+
+קבוצות_ids_סטטי = {
     # אנגליה
     "Liverpool": 40, "Arsenal": 42, "Manchester City": 50, "Chelsea": 49,
     "Tottenham": 47, "Manchester United": 33, "Newcastle": 34, "Aston Villa": 66,
@@ -427,6 +461,12 @@ with st.spinner("טוען נתונים..."):
     "Maccabi Netanya": 4505, "Ashdod": 4507, "Ironi Kiryat Shmona": 4510,
     "Ironi Tiberias": 6181, "Maccabi Bnei Raina": 6186,
 }
+
+# IDs דינמיים מהנתונים עצמם (מכסה קבוצות שעלו/ירדו) — גוברים על הרשימה הסטטית
+קבוצות_ids = dict(קבוצות_ids_סטטי)
+for _שם, _id in list(zip(df["בית"], df["בית_id"])) + list(zip(df["חוץ"], df["חוץ_id"])):
+    if pd.notna(_id):
+        קבוצות_ids[_שם] = int(_id)
 
 col1, col2, col3 = st.columns(3)
 with col1:
@@ -484,7 +524,7 @@ if st.button("🔍 נתח משחק", type="primary", use_container_width=True):
             ביטחון = "בינוני ⚡"
             צבע = "orange"
 
-# Over/Under לפי היסטוריה (56% דיוק)
+        # Over/Under לפי היסטוריה (56% דיוק)
         def אחוז_over(משחקים):
             ס = משחקים["שערי בית"] + משחקים["שערי חוץ"]
             n = len(ס)
