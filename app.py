@@ -601,7 +601,10 @@ with tab1:
                corners["pO95"] if corners else "", corners["mu"] if corners else "", n_h, n_a,
                elo_p[0], elo_p[1], elo_p[2], "", "", "", "", ""]
         ok, msg = log_prediction(row)
-        st.caption(msg) if ok else st.warning(msg)
+        if ok:
+            st.caption(msg)
+        else:
+            st.warning(msg)
 
 with tab2:
     st.subheader("ביצועי המודל לפי התחזיות שתועדו")
