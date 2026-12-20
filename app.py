@@ -1,17 +1,26 @@
-import streamlit as st
-import requests
-import pandas as pd
-from datetime import datetime, timedelta
-import xml.etree.ElementTree as ET
-import statistics
+# ============================================================================
+# מנתח משחקי כדורגל, גרסה 2 (v2.0-elo-dc)
+# מודל: דירוג Elo + פואסון עם דעיכת זמן ותיקון Dixon-Coles.
+# כל הספים והמסקנות בקובץ זה נמדדו ב-Walk-Forward על משחקי בדיקה (ראה סעיפים 16-18 בתיעוד).
+# הגרסה הישנה נשמרת ב-app_v1.py לצורך חזרה אחורה.
+# ============================================================================
+import json
 import math
+import xml.etree.ElementTree as ET
+from collections import defaultdict
+from datetime import datetime, timedelta
 
-st.set_page_config(
-    page_title="⚽ מנתח משחקי כדורגל",
-    page_icon="⚽",
-    layout="wide"
-)
+import gspread
+import numpy as np
+import pandas as pd
+import requests
+import streamlit as st
+from google.oauth2.service_account import Credentials
+from scipy.optimize import minimize
+from scipy.special import expit, gammaln
+from scipy.stats import nbinom
 
+st.set_page_config(page_title="⚽ מנתח משחקי כדורגל v2", page_icon="⚽", layout="wide")
 st.markdown("""
 <style>
     .stApp { direction: rtl; }
@@ -20,614 +29,640 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+MODEL_VERSION = "v2.0-elo-dc"
 API_KEY = st.secrets["API_KEY"]
-RAPIDAPI_KEY = st.secrets["RAPIDAPI_KEY"]
+RAPIDAPI_KEY = st.secrets.get("RAPIDAPI_KEY", "")
 HEADERS = {"x-apisports-key": API_KEY}
+BASE_URL = "https://v3.football.api-sports.io"
 
-# עונה דינמית: משחקים מתחילים באוגוסט, לכן מאוגוסט ואילך העונה היא השנה הנוכחית
-_עכשיו = datetime.now()
-SEASON = _עכשיו.year if _עכשיו.month >= 8 else _עכשיו.year - 1
+_now = datetime.now()
+SEASON = _now.year if _now.month >= 8 else _now.year - 1
+HISTORY_SEASONS = list(range(SEASON - 4, SEASON + 1))
+TODAY = _now.strftime("%Y-%m-%d")
 
-LEAGUES = {
-    "Premier League": 39, "La Liga": 140, "Bundesliga": 78,
-    "Serie A": 135, "Ligue 1": 61, "Eredivisie": 88, "Ligat Ha'al": 383
-}
+LEAGUES = {"Premier League": 39, "La Liga": 140, "Bundesliga": 78,
+           "Serie A": 135, "Ligue 1": 61, "Eredivisie": 88, "Ligat Ha'al": 383}
+LEAGUE_BY_ID = {v: k for k, v in LEAGUES.items()}
 
-ערים = {
-    "Premier League": "London", "La Liga": "Madrid", "Bundesliga": "Munich",
-    "Serie A": "Milan", "Ligue 1": "Paris", "Eredivisie": "Amsterdam", "Ligat Ha'al": "Tel Aviv"
-}
+# ---- פרמטרים שנבחרו על עונת 2023 בלבד (שלב 3) ----
+ELO_K, ELO_HA, ELO_GD, ELO_CARRY = 20, 50, True, 0.85
+DC_HALF_LIFE_DAYS, DC_REG = 365, 3.0
+GN = 11  # גודל מטריצת התוצאות 11x11
 
-היום = datetime.now().strftime("%Y-%m-%d")
-לפני_חודשיים = (datetime.now() - timedelta(days=60)).strftime("%Y-%m-%d")
+# ---- ספי הרמזור שנמדדו (שלב 5). ירוק / צהוב לפי ביטחון = ההסתברות של ההימור שנבחר ----
+TL_OUTCOME = (0.51, 0.40)   # 1X2
+TL_OU25 = (0.69, 0.59)      # Over/Under 2.5
 
-@st.cache_data(ttl=3600)
-def טען_נתונים():
-    all_matches = []
-    שגיאות = []
-    for league_name, league_id in LEAGUES.items():
-        url = "https://v3.football.api-sports.io/fixtures"
-        params = {"league": league_id, "season": SEASON, "from": לפני_חודשיים, "to": היום, "status": "FT"}
+
+# ============================== נתונים ==============================
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def load_history():
+    rows, errors = [], []
+    for lname, lid in LEAGUES.items():
+        for s in HISTORY_SEASONS:
+            try:
+                r = requests.get(f"{BASE_URL}/fixtures", headers=HEADERS,
+                                 params={"league": lid, "season": s, "status": "FT"}, timeout=30)
+                data = r.json()
+            except Exception as e:
+                errors.append(f"{lname} {s}: {e}")
+                continue
+            if data.get("errors"):
+                errors.append(f"{lname} {s}: {data['errors']}")
+                continue
+            for m in data.get("response", []):
+                gh, ga = m["goals"]["home"], m["goals"]["away"]
+                if gh is None or ga is None:
+                    continue
+                rows.append({"fixture_id": m["fixture"]["id"], "ts": int(m["fixture"]["timestamp"]),
+                             "date": m["fixture"]["date"][:10], "season": s, "league_id": lid, "league": lname,
+                             "home_id": m["teams"]["home"]["id"], "home": m["teams"]["home"]["name"],
+                             "away_id": m["teams"]["away"]["id"], "away": m["teams"]["away"]["name"],
+                             "gh": int(gh), "ga": int(ga)})
+    cols = ["fixture_id", "ts", "date", "season", "league_id", "league", "home_id", "home",
+            "away_id", "away", "gh", "ga"]
+    df = pd.DataFrame(rows, columns=cols)
+    if not df.empty:
+        df = df.sort_values(["ts", "fixture_id"]).reset_index(drop=True)
+    return df, errors
+
+
+# ============================== Elo ==============================
+def elo_run(df):
+    """עובר על כל המשחקים לפי סדר זמן. מחזיר דירוגים נוכחיים והפרש הדירוג לפני כל משחק."""
+    rat = defaultdict(dict)
+    cur = {}
+    d = np.zeros(len(df))
+
+    def ensure_season(l, s):
+        if cur.get(l) != s:
+            if rat[l]:
+                m = np.mean(list(rat[l].values()))
+                for t in rat[l]:
+                    rat[l][t] = m + ELO_CARRY * (rat[l][t] - m)
+            cur[l] = s
+
+    L, S, Hh, Aa = df["league_id"].values, df["season"].values, df["home_id"].values, df["away_id"].values
+    GHh, GAa = df["gh"].values, df["ga"].values
+    for j in range(len(df)):
+        l = L[j]
+        ensure_season(l, S[j])
+        rh = rat[l].setdefault(Hh[j], 1500.0)
+        ra = rat[l].setdefault(Aa[j], 1500.0)
+        d[j] = rh - ra
+        exp = 1.0 / (1.0 + 10 ** (-((rh - ra) + ELO_HA) / 400.0))
+        s = 1.0 if GHh[j] > GAa[j] else 0.5 if GHh[j] == GAa[j] else 0.0
+        g = (1.0 + math.log(1 + abs(GHh[j] - GAa[j]))) if ELO_GD else 1.0
+        delta = ELO_K * g * (s - exp)
+        rat[l][Hh[j]] = rh + delta
+        rat[l][Aa[j]] = ra - delta
+    for l in list(rat.keys()):
+        ensure_season(l, SEASON)
+    return rat, d
+
+
+def ordlogit_fit(d, y):
+    x = d / 100.0
+
+    def nll(th):
+        b, c1, dl = th
+        c2 = c1 + np.exp(dl)
+        pA = expit(c1 - b * x)
+        pAD = expit(c2 - b * x)
+        pD = np.clip(pAD - pA, 1e-9, 1)
+        pA = np.clip(pA, 1e-9, 1)
+        pH = np.clip(1 - pAD, 1e-9, 1)
+        return -np.log(np.where(y == 0, pH, np.where(y == 1, pD, pA))).sum()
+
+    return minimize(nll, [0.8, -0.9, 0.2], method="BFGS").x
+
+
+def ordlogit_probs(th, d):
+    b, c1, dl = th
+    c2 = c1 + np.exp(dl)
+    x = d / 100.0
+    pA = expit(c1 - b * x)
+    pAD = expit(c2 - b * x)
+    return np.array([1 - pAD, pAD - pA, pA])
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def build_elo(df):
+    rat, d = elo_run(df)
+    y = np.where(df["gh"].values > df["ga"].values, 0, np.where(df["gh"].values == df["ga"].values, 1, 2))
+    use = df["season"].values >= SEASON - 3  # הראשונות משמשות לחימום הדירוג
+    th = ordlogit_fit(d[use], y[use])
+    return {k: dict(v) for k, v in rat.items()}, th
+
+
+# ============================== פואסון + Dixon-Coles ==============================
+KK = np.arange(GN)
+SUMIDX = np.add.outer(KK, KK).ravel()
+
+
+def fit_poisson(dl, t_ref):
+    teams = np.unique(np.concatenate([dl["home_id"].values, dl["away_id"].values]))
+    tmap = {t: k for k, t in enumerate(teams)}
+    nT = len(teams)
+    hi = np.fromiter((tmap[t] for t in dl["home_id"].values), int, len(dl))
+    ai = np.fromiter((tmap[t] for t in dl["away_id"].values), int, len(dl))
+    gh = dl["gh"].values.astype(float)
+    ga = dl["ga"].values.astype(float)
+    w = np.exp(-math.log(2) * ((t_ref - dl["ts"].values) / 86400.0) / DC_HALF_LIFE_DAYS)
+    reg = DC_REG
+
+    def f(th):
+        c, hadv = th[0], th[1]
+        att, dfn = th[2:2 + nT], th[2 + nT:]
+        lh = c + hadv + att[hi] - dfn[ai]
+        la = c + att[ai] - dfn[hi]
+        mh, ma = np.exp(lh), np.exp(la)
+        nll = (w * (mh - gh * lh + ma - ga * la)).sum() + 0.5 * reg * ((att ** 2).sum() + (dfn ** 2).sum())
+        rh, ra = w * (mh - gh), w * (ma - ga)
+        g = np.zeros_like(th)
+        g[0] = rh.sum() + ra.sum()
+        g[1] = rh.sum()
+        g[2:2 + nT] = np.bincount(hi, rh, nT) + np.bincount(ai, ra, nT) + reg * att
+        g[2 + nT:] = -(np.bincount(ai, rh, nT) + np.bincount(hi, ra, nT)) + reg * dfn
+        return nll, g
+
+    th0 = np.zeros(2 + 2 * nT)
+    th0[0] = math.log(max(0.5, (gh.mean() + ga.mean()) / 2))
+    r = minimize(f, th0, jac=True, method="L-BFGS-B")
+    c, hadv = r.x[0], r.x[1]
+    att, dfn = r.x[2:2 + nT], r.x[2 + nT:]
+    mh = np.exp(c + hadv + att[hi] - dfn[ai])
+    ma = np.exp(c + att[ai] - dfn[hi])
+    low = (gh <= 1) & (ga <= 1)
+    x, y, m1, m2, wl = gh[low], ga[low], mh[low], ma[low], w[low]
+    best_rho, best_ll = 0.0, -1e18
+    for rho in np.linspace(-0.25, 0.15, 41):
+        tau = np.where((x == 0) & (y == 0), 1 - m1 * m2 * rho,
+              np.where((x == 0) & (y == 1), 1 + m1 * rho,
+              np.where((x == 1) & (y == 0), 1 + m2 * rho, 1 - rho)))
+        if (tau <= 0).any():
+            continue
+        ll = (wl * np.log(tau)).sum()
+        if ll > best_ll:
+            best_rho, best_ll = rho, ll
+    return {"tmap": tmap, "att": att, "def": dfn, "c": c, "hadv": hadv, "rho": best_rho}
+
+
+def score_matrix(mh, ma, rho):
+    px = np.exp(-mh + KK * np.log(mh) - gammaln(KK + 1))
+    py = np.exp(-ma + KK * np.log(ma) - gammaln(KK + 1))
+    M = np.outer(px, py)
+    M[0, 0] *= max(1e-9, 1 - mh * ma * rho)
+    M[0, 1] *= max(1e-9, 1 + mh * rho)
+    M[1, 0] *= max(1e-9, 1 + ma * rho)
+    M[1, 1] *= max(1e-9, 1 - rho)
+    return M / M.sum()
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def fit_league_model(df, league_id):
+    dl = df[(df["league_id"] == league_id) & (df["season"] >= SEASON - 3)]
+    if len(dl) < 60:
+        return None
+    return fit_poisson(dl, float(df["ts"].max()) + 3600)
+
+
+def games_count(df, league_id, team_id, since_days=730):
+    lim = df["ts"].max() - since_days * 86400
+    d = df[(df["league_id"] == league_id) & (df["ts"] >= lim)]
+    return int(((d["home_id"] == team_id) | (d["away_id"] == team_id)).sum())
+
+
+def predict_match(df, league_id, home_id, away_id):
+    m = fit_league_model(df, league_id)
+    if m is None:
+        return None
+    ki, kj = m["tmap"].get(home_id), m["tmap"].get(away_id)
+    ah = m["att"][ki] if ki is not None else 0.0
+    dh = m["def"][ki] if ki is not None else 0.0
+    aa = m["att"][kj] if kj is not None else 0.0
+    da = m["def"][kj] if kj is not None else 0.0
+    mh = math.exp(m["c"] + m["hadv"] + ah - da)
+    ma = math.exp(m["c"] + aa - dh)
+    M = score_matrix(mh, ma, m["rho"])
+    pt = np.bincount(SUMIDX, weights=M.ravel(), minlength=2 * GN - 1)
+    flat = np.argsort(-M.ravel())[:5]
+    top5 = [(int(i // GN), int(i % GN), float(M.ravel()[i])) for i in flat]
+    out = {"mu_h": mh, "mu_a": ma, "rho": m["rho"],
+           "pH": float(np.tril(M, -1).sum()), "pD": float(np.trace(M)), "pA": float(np.triu(M, 1).sum()),
+           "pO15": float(pt[2:].sum()), "pO25": float(pt[3:].sum()), "pO35": float(pt[4:].sum()),
+           "pBTTS": float(M[1:, 1:].sum()), "exp_total": mh + ma,
+           "p01": float(pt[:2].sum()), "p23": float(pt[2:4].sum()), "p4": float(pt[4:].sum()),
+           "top5": top5, "known_home": ki is not None, "known_away": kj is not None}
+    return out
+
+
+def elo_predict(rat, th, league_id, home_id, away_id):
+    r = rat.get(league_id, {})
+    d = r.get(home_id, 1500.0) - r.get(away_id, 1500.0)
+    p = ordlogit_probs(th, np.array([d]))
+    return d, [float(x) for x in p.ravel()]
+
+
+# ============================== קרנות: התפלגות ליגתית ==============================
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def league_corner_totals(ids):
+    totals = []
+    ids = list(ids)
+    for k in range(0, len(ids), 20):
+        chunk = ids[k:k + 20]
         try:
-            response = requests.get(url, headers=HEADERS, params=params, timeout=20)
-            data = response.json()
-        except Exception as e:
-            שגיאות.append(f"{league_name}: {e}")
+            r = requests.get(f"{BASE_URL}/fixtures", headers=HEADERS,
+                             params={"ids": "-".join(str(i) for i in chunk)}, timeout=40)
+            data = r.json()
+        except Exception:
             continue
-        if data.get("errors"):
-            שגיאות.append(f"{league_name}: {data['errors']}")
-            continue
-        for match in data.get("response", []):
-            all_matches.append({
-                "ליגה": league_name,
-                "תאריך": match["fixture"]["date"][:10],
-                "בית": match["teams"]["home"]["name"],
-                "חוץ": match["teams"]["away"]["name"],
-                "בית_id": match["teams"]["home"]["id"],
-                "חוץ_id": match["teams"]["away"]["id"],
-                "שערי בית": match["goals"]["home"],
-                "שערי חוץ": match["goals"]["away"],
-                "תוצאה": "בית" if match["teams"]["home"]["winner"] else
-                          "חוץ" if match["teams"]["away"]["winner"] else "תיקו"
-            })
-    עמודות = ["ליגה", "תאריך", "בית", "חוץ", "בית_id", "חוץ_id", "שערי בית", "שערי חוץ", "תוצאה"]
-    return pd.DataFrame(all_matches, columns=עמודות), שגיאות
+        for it in data.get("response", []) or []:
+            vals = []
+            for ts_ in it.get("statistics") or []:
+                for st_ in ts_.get("statistics") or []:
+                    if st_.get("type") == "Corner Kicks" and st_.get("value") is not None:
+                        try:
+                            vals.append(int(st_["value"]))
+                        except Exception:
+                            pass
+            if len(vals) == 2:
+                totals.append(sum(vals))
+    return totals
 
-@st.cache_data(ttl=3600)
-def קבל_מצב_טבלה(league_id):
-    url = "https://v3.football.api-sports.io/standings"
-    params = {"league": league_id, "season": SEASON}
-    response = requests.get(url, headers=HEADERS, params=params)
-    data = response.json()
-    if not data.get("response"): return {}
-    טבלה = {}
-    standings = data["response"][0]["league"]["standings"][0]
-    סה_כ = len(standings)
-    for קבוצה in standings:
-        שם = קבוצה["team"]["name"]
-        מקום = קבוצה["rank"]
-        נקודות = קבוצה["points"]
-        אחוז = מקום / סה_כ
-        if מקום <= 3: אזור, בונוס = "מירוץ אליפות 🏆", 5
-        elif מקום <= 6: אזור, בונוס = "אזור אירופה 🌍", 6
-        elif אחוז >= 0.85: אזור, בונוס = "אזור הורדה 🔴", 10
-        elif אחוז >= 0.75: אזור, בונוס = "אזור פלייאוף ⚠️", 8
-        else: אזור, בונוס = "אמצע טבלה ➖", -5
-        טבלה[שם] = {"מקום": מקום, "נקודות": נקודות, "אזור": אזור, "בונוס": בונוס}
-    return טבלה
 
-def חשב_ציון_טבלה(קבוצה, ליגה, טבלאות):
-    if ליגה not in טבלאות or קבוצה not in טבלאות[ליגה]: return 0, "לא ידוע"
-    נ = טבלאות[ליגה][קבוצה]
-    return נ["בונוס"], f"מקום {נ['מקום']} | {נ['נקודות']} נק' | {נ['אזור']}"
+def corner_distribution(totals):
+    if len(totals) < 40:
+        return None
+    mu = float(np.mean(totals))
+    var = float(np.var(totals))
+    al = max(1e-4, (var - mu) / mu ** 2)
+    n = 1.0 / al
+    cdf = lambda k: float(nbinom.cdf(k, n, n / (n + mu)))
+    return {"mu": mu, "alpha": al, "n": len(totals),
+            "pO85": 1 - cdf(8), "pO95": 1 - cdf(9), "pO105": 1 - cdf(10), "pO115": 1 - cdf(11)}
 
-def חשב_מומנטום(קבוצה, df, num_matches=5):
-    df_ליגה = df[df["ליגה"].isin(list(LEAGUES.keys()))].copy()
-    בית = df_ליגה[df_ליגה["בית"] == קבוצה].copy()
-    בית["תוצאה_קבוצה"] = בית["תוצאה"].map({"בית":"ניצחון","תיקו":"תיקו","חוץ":"הפסד"})
-    חוץ = df_ליגה[df_ליגה["חוץ"] == קבוצה].copy()
-    חוץ["תוצאה_קבוצה"] = חוץ["תוצאה"].map({"חוץ":"ניצחון","תיקו":"תיקו","בית":"הפסד"})
-    כל_משחקים = pd.concat([בית[["תאריך","תוצאה_קבוצה"]], חוץ[["תאריך","תוצאה_קבוצה"]]]).sort_values("תאריך").tail(num_matches)
-    if len(כל_משחקים) < 3:
-        בית2 = df[df["בית"] == קבוצה].copy()
-        בית2["תוצאה_קבוצה"] = בית2["תוצאה"].map({"בית":"ניצחון","תיקו":"תיקו","חוץ":"הפסד"})
-        חוץ2 = df[df["חוץ"] == קבוצה].copy()
-        חוץ2["תוצאה_קבוצה"] = חוץ2["תוצאה"].map({"חוץ":"ניצחון","תיקו":"תיקו","בית":"הפסד"})
-        כל_משחקים = pd.concat([בית2[["תאריך","תוצאה_קבוצה"]], חוץ2[["תאריך","תוצאה_קבוצה"]]]).sort_values("תאריך").tail(num_matches)
-    משקולות = list(range(1, len(כל_משחקים) + 1))
-    נקודות_משוקללות = משקל_מקסימום = 0
-    תוצאות_רשימה = []
-    for i, (_, שורה) in enumerate(כל_משחקים.iterrows()):
-        משקל = משקולות[i]
-        תוצאה = שורה["תוצאה_קבוצה"]
-        תוצאות_רשימה.append(תוצאה)
-        if תוצאה == "ניצחון": נקודות_משוקללות += 3 * משקל
-        elif תוצאה == "תיקו": נקודות_משוקללות += 1 * משקל
-        משקל_מקסימום += 3 * משקל
-    רצף = 0
-    for תוצאה in reversed(תוצאות_רשימה):
-        if תוצאה == "ניצחון": רצף += 1
-        else: break
-    בונוס = 10 if רצף >= 3 else 5 if רצף == 2 else 0
-    אחוז = round((נקודות_משוקללות / משקל_מקסימום) * 100) if משקל_מקסימום > 0 else 0
-    return {"מומנטום": min(92, אחוז + בונוס), "משחקים": תוצאות_רשימה, "רצף_ניצחונות": רצף}
 
-def קבל_h2h(id_בית, id_חוץ):
-    if not id_בית or not id_חוץ: return None
-    url = "https://v3.football.api-sports.io/fixtures/headtohead"
-    params = {"h2h": f"{id_בית}-{id_חוץ}", "from": "2020-01-01", "to": היום}
-    response = requests.get(url, headers=HEADERS, params=params)
-    data = response.json()
-    if not data.get("response"): return None
-    ניצחונות_בית = ניצחונות_חוץ = תיקו = 0
-    שערים = []
-    משחקים = sorted(data["response"], key=lambda x: x["fixture"]["date"])[-10:]
-    for משחק in משחקים:
-        בית_id = משחק["teams"]["home"]["id"]
-        תב = משחק["teams"]["home"]["winner"]
-        תח = משחק["teams"]["away"]["winner"]
-        שערי_בית = משחק["goals"]["home"] or 0
-        שערי_חוץ = משחק["goals"]["away"] or 0
-        שערים.append(שערי_בית + שערי_חוץ)
-        if בית_id == id_בית:
-            if תב: ניצחונות_בית += 1
-            elif תח: ניצחונות_חוץ += 1
-            else: תיקו += 1
-        else:
-            if תח: ניצחונות_בית += 1
-            elif תב: ניצחונות_חוץ += 1
-            else: תיקו += 1
-    return {"מספר_משחקים": len(משחקים), "ניצחונות_בית": ניצחונות_בית,
-            "ניצחונות_חוץ": ניצחונות_חוץ, "תיקו": תיקו,
-            "ממוצע_שערים": round(sum(שערים)/len(שערים), 2) if שערים else 2.0}
+# ============================== רמזור ==============================
+def light(conf, thresholds):
+    g, y = thresholds
+    return "🟢" if conf >= g else "🟡" if conf >= y else "🔴"
 
-def חשב_poisson(lambda_val, k):
-    return (math.exp(-lambda_val) * (lambda_val ** k)) / math.factorial(k)
 
-def חשב_שערים_poisson(קבוצת_בית, קבוצת_חוץ, df):
-    משחקי_בית = df[df["בית"] == קבוצת_בית]
-    משחקי_חוץ = df[df["חוץ"] == קבוצת_חוץ]
-    if len(משחקי_בית) == 0 or len(משחקי_חוץ) == 0: return None
-    התקפת_בית = משחקי_בית["שערי בית"].mean()
-    הגנת_בית = משחקי_בית["שערי חוץ"].mean()
-    התקפת_חוץ = משחקי_חוץ["שערי חוץ"].mean()
-    הגנת_חוץ = משחקי_חוץ["שערי בית"].mean()
-    lambda_בית = (התקפת_בית + הגנת_חוץ) / 2
-    lambda_חוץ = (התקפת_חוץ + הגנת_בית) / 2
-    lambda_סה_כ = lambda_בית + lambda_חוץ
-    p = {k: חשב_poisson(lambda_סה_כ, k) for k in range(11)}
-    p_0_1 = round((p[0] + p[1]) * 100)
-    p_2_3 = round((p[2] + p[3]) * 100)
-    p_4_plus = round(100 - p_0_1 - p_2_3)
-    p_under = round((p[0] + p[1] + p[2]) * 100)
-    p_over = round(100 - p_under)
-    return {
-        "0-1": p_0_1, "2-3": p_2_3, "4+": p_4_plus,
-        "under_2.5": p_under, "over_2.5": p_over,
-        "lambda_סה_כ": round(lambda_סה_כ, 2)
-    }
-
-def חשב_טווח_שערים(קבוצת_בית, קבוצת_חוץ, df):
-    """שיטה משולבת — Poisson לטווח + היסטוריה ל-O/U"""
-    משחקי_בית = df[df["בית"] == קבוצת_בית]
-    משחקי_חוץ = df[df["חוץ"] == קבוצת_חוץ]
-    if len(משחקי_בית) == 0 or len(משחקי_חוץ) == 0: return None, None, None
-    תוצאת_poisson = חשב_שערים_poisson(קבוצת_בית, קבוצת_חוץ, df)
-    if not תוצאת_poisson: return None, None, None
-    התפלגות = {"0-1": תוצאת_poisson["0-1"], "2-3": תוצאת_poisson["2-3"], "4+": תוצאת_poisson["4+"]}
-    טווח_שערים = max(התפלגות, key=התפלגות.get)
-    סה_כ_צפוי = תוצאת_poisson["lambda_סה_כ"]
-    return טווח_שערים, round(סה_כ_צפוי, 2), התפלגות
-
-def קבל_קרנות(team_id, league_id, num_matches=5):
-    url = "https://v3.football.api-sports.io/fixtures"
-    params = {"team": team_id, "league": league_id, "season": SEASON, "last": num_matches, "status": "FT"}
-    response = requests.get(url, headers=HEADERS, params=params)
-    data = response.json()
-    if data.get("errors") or not data.get("response"): return None
-    קרנות_לטובת = []
-    for משחק in data["response"][:num_matches]:
-        fixture_id = משחק["fixture"]["id"]
-        url_סטט = "https://v3.football.api-sports.io/fixtures/statistics"
-        response_סטט = requests.get(url_סטט, headers=HEADERS, params={"fixture": fixture_id})
-        data_סטט = response_סטט.json()
-        if not data_סטט.get("response"): continue
-        for קבוצה_סטט in data_סטט["response"]:
-            if קבוצה_סטט["team"]["id"] == team_id:
-                for סטטיסטיקה in קבוצה_סטט["statistics"]:
-                    if סטטיסטיקה["type"] == "Corner Kicks":
-                        קרנות_לטובת.append(int(סטטיסטיקה["value"] or 0))
-    return round(sum(קרנות_לטובת)/len(קרנות_לטובת), 1) if קרנות_לטובת else None
-
-@st.cache_data(ttl=3600)
-def קבל_פציעות(team_id, league_id):
-    url = "https://v3.football.api-sports.io/injuries"
-    params = {"team": team_id, "league": league_id, "season": SEASON}
-    response = requests.get(url, headers=HEADERS, params=params)
-    data = response.json()
-    if data.get("errors") or not data.get("response"): return []
-    ממוינים = sorted(data["response"], key=lambda x: x["fixture"]["date"], reverse=True)
-    תאריך_אחרון = ממוינים[0]["fixture"]["date"][:10]
-    שחקנים_שראינו = set()
-    נעדרים = []
-    for רשומה in ממוינים:
-        if רשומה["fixture"]["date"][:10] != תאריך_אחרון: break
-        if רשומה["team"]["id"] != team_id: continue
-        player_id = רשומה["player"]["id"]
-        if player_id in שחקנים_שראינו: continue
-        שחקנים_שראינו.add(player_id)
-        נעדרים.append({"שם": רשומה["player"]["name"], "סיבה": רשומה["player"]["reason"]})
-    return נעדרים
-
-@st.cache_data(ttl=600)
-def קבל_חדשות(שם_קבוצה):
+# ============================== מידע נוסף (לא נכנס לחישוב) ==============================
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_injuries(team_id, league_id):
     try:
-        url = f"https://news.google.com/rss/search?q={שם_קבוצה}+football&hl=en&gl=US&ceid=US:en"
-        response = requests.get(url, timeout=5)
-        root = ET.fromstring(response.content)
-        חדשות = []
-        for item in root.findall(".//item")[:3]:
-            כותרת = item.find("title").text
-            חדשות.append(כותרת)
-        return חדשות
-    except: return []
+        data = requests.get(f"{BASE_URL}/injuries", headers=HEADERS,
+                            params={"team": team_id, "league": league_id, "season": SEASON}, timeout=20).json()
+    except Exception:
+        return []
+    if data.get("errors") or not data.get("response"):
+        return []
+    srt = sorted(data["response"], key=lambda x: x["fixture"]["date"], reverse=True)
+    last = srt[0]["fixture"]["date"][:10]
+    seen, out = set(), []
+    for rec in srt:
+        if rec["fixture"]["date"][:10] != last:
+            break
+        if rec["team"]["id"] != team_id or rec["player"]["id"] in seen:
+            continue
+        seen.add(rec["player"]["id"])
+        out.append({"שם": rec["player"]["name"], "סיבה": rec["player"]["reason"]})
+    return out
 
-def קבל_דעה_שנייה(קבוצת_בית, קבוצת_חוץ):
-    url = "https://football-prediction-api.p.rapidapi.com/api/v2/predictions"
-    params = {"market": "classic", "iso_date": היום, "federation": "UEFA"}
-    headers = {"X-RapidAPI-Key": RAPIDAPI_KEY, "X-RapidAPI-Host": "football-prediction-api.p.rapidapi.com"}
-    response = requests.get(url, headers=headers, params=params)
-    data = response.json()
-    if isinstance(data, dict) and data.get("error"): return None
-    תחזיות = data.get("data", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
-    def נרמל(שם): return שם.lower().strip()
-    בית_נ = נרמל(קבוצת_בית)
-    חוץ_נ = נרמל(קבוצת_חוץ)
-    for ת in תחזיות:
-        home_api = נרמל(ת.get("home_team", ""))
-        away_api = נרמל(ת.get("away_team", ""))
-        בית_נמצא = בית_נ in home_api or home_api in בית_נ or any(מ in home_api for מ in בית_נ.split() if len(מ) > 3)
-        חוץ_נמצא = חוץ_נ in away_api or away_api in חוץ_נ or any(מ in away_api for מ in חוץ_נ.split() if len(מ) > 3)
-        if בית_נמצא and חוץ_נמצא:
-            pred = ת.get("prediction", "")
-            if pred == "1": pred_טקסט = f"ניצחון {ת['home_team']}"
-            elif pred == "2": pred_טקסט = f"ניצחון {ת['away_team']}"
-            elif pred == "X": pred_טקסט = "תיקו"
-            else: pred_טקסט = "לא ידוע"
-            odds = ת.get("odds", {})
-            return {"תחזית": pred_טקסט, "תחזית_מספר": pred,
-                    "מכרז_בית": odds.get("1","N/A"), "מכרז_תיקו": odds.get("X","N/A"),
-                    "מכרז_חוץ": odds.get("2","N/A")}
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_news(team):
+    try:
+        url = f"https://news.google.com/rss/search?q={team}+football&hl=en&gl=US&ceid=US:en"
+        root = ET.fromstring(requests.get(url, timeout=5).content)
+        return [it.find("title").text for it in root.findall(".//item")[:3]]
+    except Exception:
+        return []
+
+
+def get_second_opinion(home, away):
+    if not RAPIDAPI_KEY:
+        return None
+    try:
+        r = requests.get("https://football-prediction-api.p.rapidapi.com/api/v2/predictions",
+                         params={"market": "classic", "iso_date": TODAY, "federation": "UEFA"},
+                         headers={"X-RapidAPI-Key": RAPIDAPI_KEY,
+                                  "X-RapidAPI-Host": "football-prediction-api.p.rapidapi.com"}, timeout=20)
+        data = r.json()
+    except Exception:
+        return None
+    if isinstance(data, dict) and data.get("error"):
+        return None
+    preds = data.get("data", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    nm = lambda s: s.lower().strip()
+    h, a = nm(home), nm(away)
+    for p in preds:
+        ph, pa = nm(p.get("home_team", "")), nm(p.get("away_team", ""))
+        ok_h = h in ph or ph in h or any(w in ph for w in h.split() if len(w) > 3)
+        ok_a = a in pa or pa in a or any(w in pa for w in a.split() if len(w) > 3)
+        if ok_h and ok_a:
+            return {"pred": p.get("prediction", ""), "odds": p.get("odds", {})}
     return None
 
-def זהה_משבר(קבוצה, df):
-    df_ליגה = df[df["ליגה"].isin(list(LEAGUES.keys()))].copy()
-    בית = df_ליגה[df_ליגה["בית"] == קבוצה].copy()
-    בית["תוצאה_קבוצה"] = בית["תוצאה"].map({"בית":"ניצחון","תיקו":"תיקו","חוץ":"הפסד"})
-    חוץ = df_ליגה[df_ליגה["חוץ"] == קבוצה].copy()
-    חוץ["תוצאה_קבוצה"] = חוץ["תוצאה"].map({"חוץ":"ניצחון","תיקו":"תיקו","בית":"הפסד"})
-    כל_משחקים = pd.concat([בית[["תאריך","תוצאה_קבוצה"]], חוץ[["תאריך","תוצאה_קבוצה"]]]).sort_values("תאריך").tail(6)
-    if len(כל_משחקים) < 4: return False, ""
-    אחרונים_4 = כל_משחקים.tail(4)["תוצאה_קבוצה"].tolist()
-    if אחרונים_4.count("הפסד") >= 3:
-        return True, f"⚠️ משבר! {אחרונים_4.count('הפסד')} הפסדות מתוך 4 אחרונים"
-    ראשונים_2 = כל_משחקים.head(2)["תוצאה_קבוצה"].tolist()
-    אחרונים_2 = כל_משחקים.tail(2)["תוצאה_קבוצה"].tolist()
-    if ראשונים_2.count("ניצחון") == 2 and אחרונים_2.count("הפסד") == 2:
-        return True, "⚠️ ירידה חדה — בדוק שינויים בקבוצה"
-    return False, ""
 
-def חשב_רמזור(ת, דעה_שנייה=None, id_בית=None, id_חוץ=None, ליגה=None):
-    # רמזור תוצאה
-    הפרש = abs(ת["ציון_בית"] - ת["ציון_חוץ"])
-    יש_הסכמה = False
-    if דעה_שנייה:
-        pred = דעה_שנייה.get("תחזית_מספר", "")
-        if pred == "1" and ת["ציון_בית"] > ת["ציון_חוץ"]: יש_הסכמה = True
-        elif pred == "2" and ת["ציון_חוץ"] > ת["ציון_בית"]: יש_הסכמה = True
-        elif pred == "X" and "תיקו" in ת["המלצה"]: יש_הסכמה = True
-    האם_תיקו = "תיקו" in ת["המלצה"]
-    if האם_תיקו:
-        רמזור_תוצאה, סיבת_תוצאה = "🔴", "תיקו — קשה לחיזוי"
-    elif הפרש >= 20 and "גבוה" in ת["ביטחון"] and יש_הסכמה:
-        רמזור_תוצאה, סיבת_תוצאה = "🟢", f"הפרש {הפרש} + ביטחון גבוה + דעה שנייה מסכימה"
-    elif הפרש >= 15 and ("גבוה" in ת["ביטחון"] or יש_הסכמה):
-        רמזור_תוצאה, סיבת_תוצאה = "🟡", f"הפרש {הפרש} + {'ביטחון גבוה' if 'גבוה' in ת['ביטחון'] else 'דעה שנייה מסכימה'}"
-    else:
-        רמזור_תוצאה, סיבת_תוצאה = "🔴", f"הפרש {הפרש} — לא מספיק ברור"
+# ============================== תיעוד ל-Google Sheets ==============================
+SHEET_ID = "1n2yRVm8aw8b_rliXOJ0COqd2v1fjkDeFePOj-oSsl7M"
+LOG_TAB = "לוג_v2"
+LOG_COLS = ["תאריך ניתוח", "ליגה", "בית", "חוץ", "גרסת מודל",
+            "pH", "pD", "pA", "תוצאה מובילה", "ביטחון תוצאה", "רמזור תוצאה",
+            "pOver1.5", "pOver2.5", "pOver3.5", "pBTTS", "שערים צפויים", "רמזור O/U 2.5",
+            "קרנות pOver9.5", "קרנות צפויות", "משחקי בסיס בית", "משחקי בסיס חוץ",
+            "Elo pH", "Elo pD", "Elo pA",
+            "תוצאה בפועל", "שערי בית בפועל", "שערי חוץ בפועל", "פגיעה תוצאה", "פגיעה O/U 2.5"]
+ACTUAL_FIRST = LOG_COLS.index("תוצאה בפועל")  # אינדקס 24
 
-    # רמזור Over/Under
-    התפלגות = ת.get("התפלגות")
-    סה_כ_צפוי = ת.get("סה_כ_צפוי")
-    if התפלגות and סה_כ_צפוי:
-        הכיוון_החזק = max(התפלגות["0-1"], התפלגות["2-3"] + התפלגות["4+"])
-        if הכיוון_החזק >= 70 and (סה_כ_צפוי <= 1.5 or סה_כ_צפוי >= 3.5):
-            רמזור_ou, סיבת_ou = "🟢", f"התפלגות {הכיוון_החזק}% + ממוצע {סה_כ_צפוי} ברור"
-        elif הכיוון_החזק >= 55:
-            רמזור_ou, סיבת_ou = "🟡", f"התפלגות {הכיוון_החזק}% — בינוני"
-        else:
-            רמזור_ou, סיבת_ou = "🔴", f"התפלגות לא ברורה ({הכיוון_החזק}%)"
-    else:
-        רמזור_ou, סיבת_ou = "🔴", "אין מספיק נתונים"
 
-    # רמזור קרנות
-    if id_בית and id_חוץ and ליגה:
-        league_id = LEAGUES.get(ליגה, 39)
-        def קבל_רשימת_קרנות(team_id, lg_id):
-            url = "https://v3.football.api-sports.io/fixtures"
-            params = {"team": team_id, "league": lg_id, "season": SEASON, "last": 5, "status": "FT"}
-            response = requests.get(url, headers=HEADERS, params=params)
-            data = response.json()
-            if data.get("errors") or not data.get("response"): return []
-            קרנות_רשימה = []
-            for משחק in data["response"][:5]:
-                fixture_id = משחק["fixture"]["id"]
-                url_סטט = "https://v3.football.api-sports.io/fixtures/statistics"
-                response_סטט = requests.get(url_סטט, headers=HEADERS, params={"fixture": fixture_id})
-                data_סטט = response_סטט.json()
-                if not data_סטט.get("response"): continue
-                for קבוצה_סטט in data_סטט["response"]:
-                    if קבוצה_סטט["team"]["id"] == team_id:
-                        for סטטיסטיקה in קבוצה_סטט["statistics"]:
-                            if סטטיסטיקה["type"] == "Corner Kicks":
-                                קרנות_רשימה.append(int(סטטיסטיקה["value"] or 0))
-            return קרנות_רשימה
+@st.cache_resource
+def connect_log():
+    info = json.loads(st.secrets["GCP_JSON"])
+    creds = Credentials.from_service_account_info(info, scopes=["https://www.googleapis.com/auth/spreadsheets"])
+    sh = gspread.authorize(creds).open_by_key(SHEET_ID)
+    try:
+        ws = sh.worksheet(LOG_TAB)
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(title=LOG_TAB, rows=3000, cols=len(LOG_COLS))
+        ws.append_row(LOG_COLS)
+    return ws
 
-        רשימת_בית = קבל_רשימת_קרנות(id_בית, league_id)
-        רשימת_חוץ = קבל_רשימת_קרנות(id_חוץ, league_id)
 
-        def סטייה(רשימה):
-            if len(רשימה) < 2: return 999
-            try: return round(statistics.stdev(רשימה), 1)
-            except: return 999
+def _clean(x):
+    if x is None:
+        return ""
+    if hasattr(x, "item"):
+        return x.item()
+    if isinstance(x, float):
+        return round(x, 4)
+    return x
 
-        סטיית_בית = סטייה(רשימת_בית)
-        סטיית_חוץ = סטייה(רשימת_חוץ)
-        סטייה_ממוצעת = round((סטיית_בית + סטיית_חוץ) / 2, 1) if סטיית_בית != 999 and סטיית_חוץ != 999 else 999
-        קרנות_צפויות = ת.get("קרנות_סה_כ", 0) or 0
 
-        if סטייה_ממוצעת == 999:
-            רמזור_קרנות, סיבת_קרנות = "🔴", "אין מספיק נתונים בליגה זו"
-        elif סטייה_ממוצעת <= 2.0 and (קרנות_צפויות < 8 or קרנות_צפויות > 12):
-            רמזור_קרנות, סיבת_קרנות = "🟢", f"עקבי (סטייה {סטייה_ממוצעת}) + ממוצע ברור {קרנות_צפויות}"
-        elif סטייה_ממוצעת <= 3.5:
-            רמזור_קרנות, סיבת_קרנות = "🟡", f"בינוני עקבי (סטייה {סטייה_ממוצעת})"
-        else:
-            רמזור_קרנות, סיבת_קרנות = "🔴", f"לא עקבי (סטייה {סטייה_ממוצעת})"
-    else:
-        רמזור_קרנות, סיבת_קרנות = "🔴", "ID חסר"
+def log_prediction(row):
+    if "GCP_JSON" not in st.secrets:
+        return False, "התיעוד ל-Sheets לא מוגדר (חסר GCP_JSON ב-Secrets)"
+    try:
+        ws = connect_log()
+        row = [_clean(x) for x in row]
+        existing = ws.get_all_values()
+        key = [str(x) for x in row[:5]]
+        if any(r[:5] == key for r in existing[1:]):
+            return True, "התחזית כבר מתועדת היום (לא נוספה שורה כפולה)"
+        ws.append_row(row, value_input_option="USER_ENTERED")
+        return True, "התחזית תועדה ב-Google Sheets ✅"
+    except Exception as e:
+        return False, f"שגיאה בתיעוד ל-Sheets: {e}"
 
-    return {
-        "תוצאה": {"רמזור": רמזור_תוצאה, "סיבה": סיבת_תוצאה},
-        "over_under": {"רמזור": רמזור_ou, "סיבה": סיבת_ou},
-        "קרנות": {"רמזור": רמזור_קרנות, "סיבה": סיבת_קרנות},
-    }
 
-st.title("⚽ מנתח משחקי כדורגל")
-st.markdown(f"*נתונים עדכניים — {לפני_חודשיים} עד {היום} | עונה {SEASON}*")
+def fill_actuals(df):
+    """ממלא תוצאות בפועל לשורות לוג ישנות שהמשחק שלהן הסתיים. מחזיר כמה שורות עודכנו."""
+    ws = connect_log()
+    vals = ws.get_all_values()
+    updates, n = [], 0
+    for i, r in enumerate(vals[1:], start=2):
+        r = r + [""] * (len(LOG_COLS) - len(r))
+        if r[ACTUAL_FIRST] != "":
+            continue
+        cand = df[(df["home"] == r[2]) & (df["away"] == r[3]) & (df["date"] >= r[0])]
+        if cand.empty:
+            continue
+        g = cand.iloc[0]
+        res = "בית" if g["gh"] > g["ga"] else "תיקו" if g["gh"] == g["ga"] else "חוץ"
+        top = r[8]
+        hit1 = int(top == res)
+        over = g["gh"] + g["ga"] >= 3
+        try:
+            hit2 = int((float(r[12]) >= 0.5) == over)
+        except ValueError:
+            hit2 = ""
+        updates.append({"range": f"{gspread.utils.rowcol_to_a1(i, ACTUAL_FIRST + 1)}:{gspread.utils.rowcol_to_a1(i, len(LOG_COLS))}",
+                        "values": [[res, int(g["gh"]), int(g["ga"]), hit1, hit2]]})
+        n += 1
+    if updates:
+        ws.batch_update(updates, value_input_option="USER_ENTERED")
+    return n
 
-with st.spinner("טוען נתונים..."):
-    df, שגיאות_api = טען_נתונים()
-    טבלאות = {ל: קבל_מצב_טבלה(league_id) for ל, league_id in LEAGUES.items()}
 
-# === בדיקת תקינות: אם אין נתונים — מציגים אבחון במקום לקרוס ===
+def wilson(h, n, z=1.96):
+    if n == 0:
+        return (float("nan"), float("nan"))
+    p = h / n
+    d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    w = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return c - w, c + w
+
+
+# ============================== ממשק ==============================
+st.title("⚽ מנתח משחקי כדורגל (גרסה 2)")
+st.caption(f"מודל {MODEL_VERSION}: Elo + פואסון עם דעיכת זמן ותיקון Dixon-Coles. עונה {SEASON}.")
+
+with st.spinner("טוען היסטוריית משחקים (עד כמה דקות בהרצה ראשונה)..."):
+    df, api_errors = load_history()
+
 if df.empty:
-    st.error(f"לא התקבלו משחקים מה-API (עונה {SEASON}, {לפני_חודשיים} עד {היום}).")
-    if שגיאות_api:
-        st.markdown("**שגיאות שהוחזרו מה-API:**")
-        for ש in שגיאות_api:
-            st.code(ש)
-        st.info("אם מופיעה שגיאת תוכנית (Plan/Free) או חריגה ממכסה — זו המגבלה של ה-API ולא של הקוד.")
-    else:
-        st.info("ה-API ענה תקין אבל בלי משחקים בטווח התאריכים (כנראה פגרה). אפשר להרחיב את הטווח ב-לפני_חודשיים.")
+    st.error("לא התקבלו משחקים מה-API.")
+    for e in api_errors:
+        st.code(e)
+    st.info("בדוק את המנוי ב-API-Football ואת המפתח ב-Secrets.")
     if st.button("🔄 נקה מטמון ונסה שוב"):
         st.cache_data.clear()
         st.rerun()
     st.stop()
+if api_errors:
+    with st.expander(f"⚠️ שגיאות חלקיות מה-API ({len(api_errors)})"):
+        for e in api_errors:
+            st.code(e)
 
-if שגיאות_api:
-    with st.expander(f"⚠️ שגיאות חלקיות מה-API ({len(שגיאות_api)})"):
-        for ש in שגיאות_api:
-            st.code(ש)
+with st.spinner("מחשב דירוגי Elo..."):
+    elo_rat, elo_th = build_elo(df)
 
-קבוצות_לפי_ליגה = {ל: sorted(df[df["ליגה"] == ל]["בית"].unique().tolist()) for ל in LEAGUES.keys()}
-קבוצות_לפי_ליגה = {ל: ק for ל, ק in קבוצות_לפי_ליגה.items() if ק}
+tab1, tab2, tab3 = st.tabs(["🔍 ניתוח משחק", "📊 ביצועי המודל במעקב", "ℹ️ איך המודל עובד"])
 
-קבוצות_ids_סטטי = {
-    # אנגליה
-    "Liverpool": 40, "Arsenal": 42, "Manchester City": 50, "Chelsea": 49,
-    "Tottenham": 47, "Manchester United": 33, "Newcastle": 34, "Aston Villa": 66,
-    "Brighton": 51, "West Ham": 48, "Wolves": 39, "Crystal Palace": 52,
-    "Fulham": 36, "Brentford": 55, "Nottingham Forest": 65, "Everton": 45,
-    "Leicester": 46, "Southampton": 41, "Ipswich": 57, "Bournemouth": 35,
-    # ספרד
-    "Real Madrid": 541, "Barcelona": 529, "Atletico Madrid": 530, "Sevilla": 536,
-    "Real Betis": 543, "Valencia": 532, "Athletic Club": 531, "Villarreal": 533,
-    "Real Sociedad": 548, "Girona": 547, "Osasuna": 727, "Getafe": 546,
-    "Rayo Vallecano": 728, "Mallorca": 538, "Las Palmas": 534, "Celta Vigo": 542,
-    "Alaves": 720, "Leganes": 723, "Espanyol": 544, "Valladolid": 724,
-    # גרמניה
-    "Bayern München": 157, "Borussia Dortmund": 165, "Bayer Leverkusen": 168,
-    "RB Leipzig": 173, "Eintracht Frankfurt": 169, "VfB Stuttgart": 172,
-    "SC Freiburg": 160, "Werder Bremen": 162, "1899 Hoffenheim": 167,
-    "Borussia Mönchengladbach": 163, "Union Berlin": 164, "FC Augsburg": 170,
-    "VfL Wolfsburg": 161, "FSV Mainz 05": 178, "Holstein Kiel": 176,
-    "FC St. Pauli": 182, "VfL Bochum": 166, "1. FC Heidenheim": 180,
-    # איטליה
-    "Inter": 505, "AC Milan": 489, "Juventus": 496, "Napoli": 492,
-    "Atalanta": 499, "Lazio": 487, "AS Roma": 497, "Fiorentina": 502,
-    "Bologna": 500, "Torino": 503, "Lecce": 867, "Udinese": 494,
-    "Genoa": 495, "Cagliari": 490, "Hellas Verona": 504,
-    "Sassuolo": 488, "Como": 895, "Parma": 523,
-    "Cremonese": 520, "Pisa": 801,
-    # צרפת
-    "Angers": 77, "Lille": 79, "Lyon": 80, "Marseille": 81,
-    "Nantes": 83, "Nice": 84, "Paris Saint Germain": 85, "Monaco": 91,
-    "Rennes": 94, "Strasbourg": 95, "Toulouse": 96, "Lorient": 97,
-    "Stade Brestois 29": 106, "Auxerre": 108, "Le Havre": 111,
-    "Metz": 112, "Paris FC": 114, "Lens": 116,
-    # הולנד
-    "PEC Zwolle": 193, "Ajax": 194, "Willem II": 195, "Excelsior": 196,
-    "PSV Eindhoven": 197, "De Graafschap": 199, "AZ Alkmaar": 201,
-    "Groningen": 202, "NAC Breda": 203, "Fortuna Sittard": 205,
-    "Heracles": 206, "Utrecht": 207, "Feyenoord": 209, "Heerenveen": 210,
-    "GO Ahead Eagles": 410, "NEC Nijmegen": 413, "Roda": 414, "Twente": 415,
-    "FC Volendam": 416, "Waalwijk": 417, "Almere City FC": 419,
-    "Den Bosch": 421, "Sparta Rotterdam": 426, "Telstar": 427,
-    # ישראל
-    "Hapoel Beer Sheva": 563, "Maccabi Tel Aviv": 604, "Beitar Jerusalem": 657,
-    "Hapoel Haifa": 2253, "Maccabi Haifa": 4195, "Bnei Sakhnin": 4481,
-    "Hapoel Katamon": 4486, "Hapoel Petah Tikva": 4488, "Hapoel Tel Aviv": 4501,
-    "Maccabi Netanya": 4505, "Ashdod": 4507, "Ironi Kiryat Shmona": 4510,
-    "Ironi Tiberias": 6181, "Maccabi Bnei Raina": 6186,
-}
+with tab1:
+    cur = df[df["season"] == SEASON]
+    teams_by_league = {}
+    for lname, lid in LEAGUES.items():
+        base = cur if (cur["league_id"] == lid).any() else df[df["season"] == SEASON - 1]
+        d = base[base["league_id"] == lid]
+        names = sorted(set(d["home"]) | set(d["away"]))
+        if names:
+            teams_by_league[lname] = names
+    name_to_id = {}
+    for _, r in df.iterrows():
+        name_to_id[(r["league_id"], r["home"])] = r["home_id"]
+        name_to_id[(r["league_id"], r["away"])] = r["away_id"]
 
-# IDs דינמיים מהנתונים עצמם (מכסה קבוצות שעלו/ירדו) — גוברים על הרשימה הסטטית
-קבוצות_ids = dict(קבוצות_ids_סטטי)
-for _שם, _id in list(zip(df["בית"], df["בית_id"])) + list(zip(df["חוץ"], df["חוץ_id"])):
-    if pd.notna(_id):
-        קבוצות_ids[_שם] = int(_id)
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        league = st.selectbox("ליגה", list(teams_by_league.keys()))
+    with c2:
+        home = st.selectbox("קבוצת בית", teams_by_league[league])
+    with c3:
+        away = st.selectbox("קבוצת חוץ", [t for t in teams_by_league[league] if t != home])
 
-col1, col2, col3 = st.columns(3)
-with col1:
-    ליגה = st.selectbox("ליגה", list(קבוצות_לפי_ליגה.keys()))
-with col2:
-    קבוצת_בית = st.selectbox("קבוצת בית", קבוצות_לפי_ליגה[ליגה])
-with col3:
-    אפשרויות_חוץ = [ק for ק in קבוצות_לפי_ליגה[ליגה] if ק != קבוצת_בית]
-    קבוצת_חוץ = st.selectbox("קבוצת חוץ", אפשרויות_חוץ)
+    if st.button("🔍 נתח משחק", type="primary", use_container_width=True):
+        lid = LEAGUES[league]
+        hid, aid = name_to_id.get((lid, home)), name_to_id.get((lid, away))
+        with st.spinner("מחשב..."):
+            pred = predict_match(df, lid, hid, aid)
+            if pred is None:
+                st.error("אין מספיק משחקים בליגה כדי לחשב.")
+                st.stop()
+            elo_d, elo_p = elo_predict(elo_rat, elo_th, lid, hid, aid)
+            n_h, n_a = games_count(df, lid, hid), games_count(df, lid, aid)
+            ids = tuple(int(x) for x in df[(df["league_id"] == lid)].tail(160)["fixture_id"].tolist())
+            corners = corner_distribution(league_corner_totals(ids))
+            inj_h, inj_a = get_injuries(hid, lid), get_injuries(aid, lid)
+            news_h, news_a = get_news(home), get_news(away)
+            second = get_second_opinion(home, away)
 
-if st.button("🔍 נתח משחק", type="primary", use_container_width=True):
-    id_בית = קבוצות_ids.get(קבוצת_בית)
-    id_חוץ = קבוצות_ids.get(קבוצת_חוץ)
-    league_id = LEAGUES[ליגה]
+        probs = [pred["pH"], pred["pD"], pred["pA"]]
+        labels = [f"ניצחון {home}", "תיקו", f"ניצחון {away}"]
+        top = int(np.argmax(probs))
+        conf = probs[top]
+        tl_out = light(conf, TL_OUTCOME)
+        ou_pick_over = pred["pO25"] >= 0.5
+        ou_conf = max(pred["pO25"], 1 - pred["pO25"])
+        tl_ou = light(ou_conf, TL_OU25)
 
-    with st.spinner("מנתח..."):
-        מומנטום_בית = חשב_מומנטום(קבוצת_בית, df)
-        מומנטום_חוץ = חשב_מומנטום(קבוצת_חוץ, df)
-        בונוס_בית, תיאור_טבלה_בית = חשב_ציון_טבלה(קבוצת_בית, ליגה, טבלאות)
-        בונוס_חוץ, תיאור_טבלה_חוץ = חשב_ציון_טבלה(קבוצת_חוץ, ליגה, טבלאות)
-        ציון_בית = min(100, מומנטום_בית["מומנטום"] + בונוס_בית + 7)
-        ציון_חוץ = min(100, מומנטום_חוץ["מומנטום"] + בונוס_חוץ)
-        h2h = קבל_h2h(id_בית, id_חוץ)
-        טווח_שערים, סה_כ_צפוי, התפלגות = חשב_טווח_שערים(קבוצת_בית, קבוצת_חוץ, df)
-        if h2h and סה_כ_צפוי: סה_כ_צפוי = round((סה_כ_צפוי + h2h["ממוצע_שערים"]) / 2, 2)
-        נעדרים_בית = קבל_פציעות(id_בית, league_id) if id_בית else []
-        נעדרים_חוץ = קבל_פציעות(id_חוץ, league_id) if id_חוץ else []
-        קרנות_בית = קבל_קרנות(id_בית, league_id) if id_בית else None
-        קרנות_חוץ = קבל_קרנות(id_חוץ, league_id) if id_חוץ else None
-        קרנות_סה_כ = round(קרנות_בית + קרנות_חוץ, 1) if קרנות_בית and קרנות_חוץ else None
-        טווח_קרנות = "0-8" if קרנות_סה_כ and קרנות_סה_כ < 9 else "9-11" if קרנות_סה_כ and קרנות_סה_כ < 12 else "12+"
-        דעה_שנייה = קבל_דעה_שנייה(קבוצת_בית, קבוצת_חוץ)
-        משבר_בית, הודעת_משבר_בית = זהה_משבר(קבוצת_בית, df)
-        משבר_חוץ, הודעת_משבר_חוץ = זהה_משבר(קבוצת_חוץ, df)
-        חדשות_בית = קבל_חדשות(קבוצת_בית)
-        חדשות_חוץ = קבל_חדשות(קבוצת_חוץ)
+        st.markdown("---")
+        st.subheader(f"🏟️ {home} נגד {away} | {league}")
+        warn = []
+        if not pred["known_home"] or n_h < 10:
+            warn.append(f"{home}: מעט משחקים בבסיס ({n_h} ב-24 החודשים האחרונים). התחזית פחות אמינה.")
+        if not pred["known_away"] or n_a < 10:
+            warn.append(f"{away}: מעט משחקים בבסיס ({n_a} ב-24 החודשים האחרונים). התחזית פחות אמינה.")
+        for w in warn:
+            st.warning(w)
 
-        הפרש = ציון_בית - ציון_חוץ
-        נטייה_לתיקו = 0
-        if h2h and h2h["תיקו"] >= 3: נטייה_לתיקו += 15
-        if (40 < ציון_בית < 70 and 40 < ציון_חוץ < 70): נטייה_לתיקו += 10
-        if abs(הפרש) < 8: נטייה_לתיקו += 10
-        סף = max(5, 18 - נטייה_לתיקו)
+        st.markdown("### 🎯 תוצאת המשחק")
+        m1, m2, m3 = st.columns(3)
+        m1.metric(f"ניצחון {home}", f"{pred['pH'] * 100:.0f}%")
+        m2.metric("תיקו", f"{pred['pD'] * 100:.0f}%")
+        m3.metric(f"ניצחון {away}", f"{pred['pA'] * 100:.0f}%")
+        st.info(f"{tl_out} הימור מוביל: **{labels[top]}** בהסתברות {conf * 100:.0f}%")
+        st.caption("רמזור התוצאה נמדד על 5,589 משחקי בדיקה: 🟢 (51%+) פגע בכ-63%, 🟡 (40%-51%) בכ-45%, 🔴 מתחת ל-40% בכ-37%. "
+                   "תיקו כמעט אף פעם לא ההסתברות הגבוהה ביותר, ולכן מוצגת ההסתברות עצמה.")
+        elo_top = int(np.argmax(elo_p))
+        agree = "מסכים" if elo_top == top else "חלוק"
+        st.caption(f"בדיקה משלימה, מודל Elo: בית {elo_p[0] * 100:.0f}% | תיקו {elo_p[1] * 100:.0f}% | חוץ {elo_p[2] * 100:.0f}% "
+                   f"(הפרש דירוג {elo_d:+.0f}). Elo {agree} עם המודל הראשי.")
 
-        if הפרש > סף:
-            המלצה = f"ניצחון {קבוצת_בית}"
-            ביטחון = "גבוה 🔥" if הפרש > 25 else "בינוני ⚡"
-            צבע = "green"
-        elif הפרש < -סף:
-            המלצה = f"ניצחון {קבוצת_חוץ}"
-            ביטחון = "גבוה 🔥" if הפרש < -25 else "בינוני ⚡"
-            צבע = "green"
+        st.markdown("### ⚽ שערים")
+        g1, g2, g3, g4 = st.columns(4)
+        g1.metric("סה\"כ שערים צפוי", f"{pred['exp_total']:.2f}")
+        g2.metric("Over 1.5", f"{pred['pO15'] * 100:.0f}%")
+        g3.metric("Over 3.5", f"{pred['pO35'] * 100:.0f}%")
+        g4.metric("שתיהן מבקיעות", f"{pred['pBTTS'] * 100:.0f}%")
+        side = "Over 2.5" if ou_pick_over else "Under 2.5"
+        st.info(f"{tl_ou} Over/Under 2.5: **{side}** בהסתברות {ou_conf * 100:.0f}% (Over 2.5 = {pred['pO25'] * 100:.0f}%)")
+        st.caption("רמזור Over/Under 2.5 נמדד: 🟢 (69%+) פגע בכ-67%-70%, 🟡 (59%-69%) בכ-58%-62%, 🔴 בכ-53%-58%. "
+                   "לקווי 1.5, 3.5 ולשתיהן מבקיעות אין רמזור, כי המודל לא עבר שם באופן יציב את ההימור הנאיבי. מוצגת הסתברות בלבד.")
+        st.caption(f"התפלגות סה\"כ שערים: 0-1: {pred['p01'] * 100:.0f}% | 2-3: {pred['p23'] * 100:.0f}% | 4+: {pred['p4'] * 100:.0f}%")
+        st.caption("תוצאות מדויקות הכי סבירות: " + " | ".join(f"{a}-{b} ({p * 100:.0f}%)" for a, b, p in pred["top5"]))
+
+        st.markdown("### 🚩 קרנות")
+        if corners:
+            k1, k2, k3, k4, k5 = st.columns(5)
+            k1.metric("ממוצע ליגה", f"{corners['mu']:.1f}")
+            k2.metric("Over 8.5", f"{corners['pO85'] * 100:.0f}%")
+            k3.metric("Over 9.5", f"{corners['pO95'] * 100:.0f}%")
+            k4.metric("Over 10.5", f"{corners['pO105'] * 100:.0f}%")
+            k5.metric("Over 11.5", f"{corners['pO115'] * 100:.0f}%")
+            st.caption(f"התפלגות בינומית שלילית על {corners['n']} משחקים אחרונים בליגה. זו התפלגות ליגתית ולא תחזית למשחק הזה. "
+                       "מודל לפי קבוצה לא ניצח את ממוצע הליגה בבדיקות, ולכן אין רמזור קרנות בגרסה זו.")
         else:
-            המלצה = "תיקו סביר"
-            ביטחון = "בינוני ⚡"
-            צבע = "orange"
+            st.warning("אין מספיק נתוני קרנות בליגה זו.")
 
-        # Over/Under לפי היסטוריה (56% דיוק)
-        def אחוז_over(משחקים):
-            ס = משחקים["שערי בית"] + משחקים["שערי חוץ"]
-            n = len(ס)
-            if n == 0: return 50
-            return round((ס > 2).sum() / n * 100)
-        משחקי_בית_ou = df[df["בית"] == קבוצת_בית]
-        משחקי_חוץ_ou = df[df["חוץ"] == קבוצת_חוץ]
-        אחוז_over_ממוצע = round((אחוז_over(משחקי_בית_ou) + אחוז_over(משחקי_חוץ_ou)) / 2)
-        if אחוז_over_ממוצע >= 50:
-            over_under = f"Over 2.5 ⚽ ({אחוז_over_ממוצע}%)"
-        else:
-            over_under = f"Under 2.5 🔒 ({100-אחוז_over_ממוצע}%)"
+        st.markdown("### ℹ️ מידע נוסף (לא נכנס לחישוב)")
+        ca, cb = st.columns(2)
+        for col, nm, inj, news in ((ca, home, inj_h, news_h), (cb, away, inj_a, news_a)):
+            with col:
+                if inj:
+                    with st.expander(f"🏥 פציעות והשעיות {nm} ({len(inj)})"):
+                        for x in inj:
+                            st.write(f"❌ {x['שם']} | {x['סיבה']}")
+                if news:
+                    with st.expander(f"📰 חדשות {nm}"):
+                        for x in news:
+                            st.write(f"• {x[:100]}")
+        if second:
+            st.caption(f"🔮 דעה שנייה (שירות חיצוני, לא נבדק): {second['pred']} | יחסים: {second['odds']}")
+        st.caption("פציעות והשעיות לא נבדקו בנתונים היסטוריים, ולכן הן מוצגות כמידע בלבד.")
 
-        הסכמה = False
-        if דעה_שנייה:
-            pred = דעה_שנייה["תחזית_מספר"]
-            if pred == "1" and קבוצת_בית.lower() in המלצה.lower(): הסכמה = True
-            elif pred == "2" and קבוצת_חוץ.lower() in המלצה.lower(): הסכמה = True
-            elif pred == "X" and "תיקו" in המלצה: הסכמה = True
-        if הסכמה and "גבוה" in ביטחון: ביטחון = "גבוה מאוד 🔥🔥"
+        row = [TODAY, league, home, away, MODEL_VERSION,
+               pred["pH"], pred["pD"], pred["pA"], ["בית", "תיקו", "חוץ"][top], conf, tl_out,
+               pred["pO15"], pred["pO25"], pred["pO35"], pred["pBTTS"], pred["exp_total"], tl_ou,
+               corners["pO95"] if corners else "", corners["mu"] if corners else "", n_h, n_a,
+               elo_p[0], elo_p[1], elo_p[2], "", "", "", "", ""]
+        ok, msg = log_prediction(row)
+        st.caption(msg) if ok else st.warning(msg)
 
-        ת_לרמזור = {
-            "ציון_בית": ציון_בית, "ציון_חוץ": ציון_חוץ,
-            "ביטחון": ביטחון, "המלצה": המלצה,
-            "התפלגות": התפלגות, "סה_כ_צפוי": סה_כ_צפוי,
-            "קרנות_סה_כ": קרנות_סה_כ
-        }
-        רמזור = חשב_רמזור(ת_לרמזור, דעה_שנייה, id_בית, id_חוץ, ליגה)
-
-    st.markdown("---")
-    st.subheader(f"🏟️ {קבוצת_בית} נגד {קבוצת_חוץ} | {ליגה}")
-
-    col_בית, col_חוץ = st.columns(2)
-
-    with col_בית:
-        st.markdown(f"### 📈 {קבוצת_בית}")
-        st.metric("ציון סופי", f"{ציון_בית}%", f"מומנטום {מומנטום_בית['מומנטום']}%")
-        st.caption(תיאור_טבלה_בית)
-        st.caption(f"רצף: {מומנטום_בית['רצף_ניצחונות']} ניצחונות | {מומנטום_בית['משחקים']}")
-        if משבר_בית:
-            st.error(הודעת_משבר_בית)
-        if נעדרים_בית:
-            with st.expander(f"🏥 פציעות ({len(נעדרים_בית)})"):
-                for נ in נעדרים_בית:
-                    st.write(f"❌ {נ['שם']} | {נ['סיבה']}")
-        if חדשות_בית:
-            with st.expander("📰 חדשות"):
-                for ח in חדשות_בית:
-                    st.write(f"• {ח[:100]}")
-
-    with col_חוץ:
-        st.markdown(f"### 📉 {קבוצת_חוץ}")
-        st.metric("ציון סופי", f"{ציון_חוץ}%", f"מומנטום {מומנטום_חוץ['מומנטום']}%")
-        st.caption(תיאור_טבלה_חוץ)
-        st.caption(f"רצף: {מומנטום_חוץ['רצף_ניצחונות']} ניצחונות | {מומנטום_חוץ['משחקים']}")
-        if משבר_חוץ:
-            st.error(הודעת_משבר_חוץ)
-        if נעדרים_חוץ:
-            with st.expander(f"🏥 פציעות ({len(נעדרים_חוץ)})"):
-                for נ in נעדרים_חוץ:
-                    st.write(f"❌ {נ['שם']} | {נ['סיבה']}")
-        if חדשות_חוץ:
-            with st.expander("📰 חדשות"):
-                for ח in חדשות_חוץ:
-                    st.write(f"• {ח[:100]}")
-
-    st.markdown("---")
-
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        if h2h:
-            st.info(f"🔄 H2H: {h2h['ניצחונות_בית']}W / {h2h['תיקו']}D / {h2h['ניצחונות_חוץ']}L | ממוצע {h2h['ממוצע_שערים']} שערים")
-    with col2:
-        if סה_כ_צפוי:
-            st.info(f"⚽ שערים: {סה_כ_צפוי} → {טווח_שערים} | {over_under}")
-            if התפלגות:
-                st.caption(f"0-1: {התפלגות['0-1']}% | 2-3: {התפלגות['2-3']}% | 4+: {התפלגות['4+']}%")
-    with col3:
-        if קרנות_סה_כ:
-            st.info(f"🚩 קרנות: {קרנות_סה_כ} → {טווח_קרנות}")
-
-    st.markdown("---")
-    st.subheader("🚦 רמזור")
-    col_ר1, col_ר2, col_ר3 = st.columns(3)
-    with col_ר1:
-        st.metric("🎯 תוצאה", רמזור["תוצאה"]["רמזור"])
-        st.caption(רמזור["תוצאה"]["סיבה"])
-    with col_ר2:
-        st.metric("⚽ Over/Under", רמזור["over_under"]["רמזור"])
-        st.caption(רמזור["over_under"]["סיבה"])
-    with col_ר3:
-        st.metric("🚩 קרנות", רמזור["קרנות"]["רמזור"])
-        st.caption(רמזור["קרנות"]["סיבה"])
-
-    st.markdown("---")
-
-    if דעה_שנייה:
-        if הסכמה:
-            st.success(f"🔮 דעה שנייה: ✅ מסכימים! | {דעה_שנייה['תחזית']} | יחסים: בית {דעה_שנייה['מכרז_בית']} | תיקו {דעה_שנייה['מכרז_תיקו']} | חוץ {דעה_שנייה['מכרז_חוץ']}")
-        else:
-            st.warning(f"🔮 דעה שנייה: ⚠️ חלוקי דעות | {דעה_שנייה['תחזית']} | יחסים: בית {דעה_שנייה['מכרז_בית']} | תיקו {דעה_שנייה['מכרז_תיקו']} | חוץ {דעה_שנייה['מכרז_חוץ']}")
-
-    if צבע == "green":
-        st.success(f"🎯 המלצה: {המלצה} | 💪 ביטחון: {ביטחון}")
+with tab2:
+    st.subheader("ביצועי המודל לפי התחזיות שתועדו")
+    st.caption("הטבלה נבנית מהלוג ב-Google Sheets (לשונית לוג_v2). כל מספר כאן מבוסס על תחזיות שנשמרו לפני המשחק.")
+    if "GCP_JSON" not in st.secrets:
+        st.warning("התיעוד ל-Sheets לא מוגדר (חסר GCP_JSON ב-Secrets).")
     else:
-        st.warning(f"🎯 המלצה: {המלצה} | 💪 ביטחון: {ביטחון}")
+        if st.button("🔄 עדכן תוצאות בפועל והצג"):
+            try:
+                n = fill_actuals(df)
+                st.success(f"עודכנו {n} שורות.")
+            except Exception as e:
+                st.error(f"שגיאה בעדכון: {e}")
+        try:
+            vals = connect_log().get_all_values()
+        except Exception as e:
+            vals = []
+            st.error(f"שגיאה בקריאת הלוג: {e}")
+        if len(vals) > 1:
+            log = pd.DataFrame([r + [""] * (len(LOG_COLS) - len(r)) for r in vals[1:]], columns=LOG_COLS)
+            st.write(f"סה\"כ תחזיות בלוג: {len(log)} | עם תוצאה בפועל: {(log['תוצאה בפועל'] != '').sum()}")
+            done = log[log["תוצאה בפועל"] != ""].copy()
+            if len(done) == 0:
+                st.info("עדיין אין משחקים שהסתיימו. לחץ על עדכון אחרי שהמשחקים יסתיימו.")
+            else:
+                done["פגיעה תוצאה"] = pd.to_numeric(done["פגיעה תוצאה"], errors="coerce")
+                done["פגיעה O/U 2.5"] = pd.to_numeric(done["פגיעה O/U 2.5"], errors="coerce")
+                rows = []
+                for nm, col, tl in (("תוצאה 1X2", "פגיעה תוצאה", "רמזור תוצאה"), ("Over/Under 2.5", "פגיעה O/U 2.5", "רמזור O/U 2.5")):
+                    for color in ("🟢", "🟡", "🔴", "הכל"):
+                        s = done if color == "הכל" else done[done[tl] == color]
+                        s = s.dropna(subset=[col])
+                        n = len(s)
+                        if n == 0:
+                            continue
+                        h = int(s[col].sum())
+                        lo, hi = wilson(h, n)
+                        rows.append({"שוק": nm, "רמזור": color, "n": n, "פגיעה %": round(100 * h / n, 1),
+                                     "CI95 %": f"[{lo * 100:.0f}, {hi * 100:.0f}]"})
+                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+                st.caption("מה לצפות לפי הבדיקות: תוצאה 🟢 כ-63%, 🟡 כ-45%, 🔴 כ-37%. Over/Under 2.5 🟢 כ-67%-70%, 🟡 כ-58%-62%. "
+                           "עם פחות ממאה משחקים בכל צבע, הטעות האפשרית גדולה (5 עד 10 נקודות).")
+
+with tab3:
+    st.subheader("איך המודל עובד")
+    st.markdown("""
+**המודל הראשי:** פואסון עם התקפה והגנה לכל קבוצה, דעיכת זמן (מחצית חיים 365 יום), כיווץ לממוצע הליגה ותיקון Dixon-Coles לתוצאות נמוכות. 
+ממטריצת התוצאות המשותפת נגזרים כל השווקים: תוצאה, Over/Under, שתיהן מבקיעות ותוצאות מדויקות. מודל Elo (K=20, יתרון בית 50, שימור 0.85 בין עונות) משמש כבדיקה משלימה.
+
+**מה נבדק (Walk-Forward, 5,589 משחקי בדיקה, עונות 2024 ואילך):**
+
+| מודל | Log Loss | דיוק תוצאה |
+|---|---|---|
+| תמיד ניצחון בית | 1.0747 | 43.0% |
+| המודל הישן של האפליקציה | לא נמדד | 41.7% |
+| Elo | 0.9940 | 52.0% |
+| **פואסון + Dixon-Coles (הנוכחי)** | **0.9909** | **52.1%** |
+
+**מה נבדק ולא שיפר:** מומנטום (חלונות שונים), ראש בראש, מוטיבציה לפי טבלה, מנוחה ועומס, מאמן חדש, חסרים מההרכב ויתרון ביתיות פרטני. 
+בעיטות למסגרת, xG והחזקה הראו כיוון חיובי אבל לא אושרו בבדיקה על עונה נפרדת, ולכן אינם במודל.
+
+**מגבלות:** אחוזי פגיעה אינם רווח, והמודל לא הושווה ליחסי הימורים. פציעות לא נבדקו בנתונים היסטוריים. 
+בשווקי שערים השיפור צנוע. גרסה קודמת נשמרת בקובץ app_v1.py.
+""")

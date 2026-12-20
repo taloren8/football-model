@@ -1,5 +1,7 @@
 streamlit
 requests
 pandas
+numpy
+scipy
 gspread
 google-auth
